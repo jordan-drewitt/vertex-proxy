@@ -35,6 +35,38 @@ from .openai_anthropic_bridge import (
 
 logger = logging.getLogger(__name__)
 
+
+def _build_vertex_url(
+    cfg: Settings,
+    region: str,
+    publisher: str,
+    model_or_endpoint_path: str,
+    api_version: str = "v1",
+) -> str:
+    """Build the correct Vertex AI API URL, supporting standard and multi-region/global locations."""
+    if region == "global":
+        host = "aiplatform.googleapis.com"
+        location_id = "global"
+    elif region == "us":
+        host = "aiplatform.us.rep.googleapis.com"
+        location_id = "us"
+    elif region == "eu":
+        host = "aiplatform.eu.rep.googleapis.com"
+        location_id = "eu"
+    else:
+        host = f"{region}-aiplatform.googleapis.com"
+        location_id = region
+
+    base = f"https://{host}/{api_version}/projects/{cfg.project_id}/locations/{location_id}"
+
+    if "endpoints/" in model_or_endpoint_path or "publishers/" in model_or_endpoint_path:
+        suffix = model_or_endpoint_path
+    else:
+        suffix = f"publishers/{publisher}/models/{model_or_endpoint_path}"
+
+    return f"{base}/{suffix}"
+
+
 # --- Ollama model registry (populated at startup) --------------------------
 _OLLAMA_MODELS: dict[str, str] = {}  # model name -> Ollama base_url
 
@@ -452,10 +484,11 @@ async def _handle_anthropic(request: Request, cfg: Settings, tm: TokenManager) -
     streaming = bool(body.get("stream"))
     # Vertex endpoint: :streamRawPredict for streaming, :rawPredict for one-shot.
     action = "streamRawPredict" if streaming else "rawPredict"
-    url = (
-        f"https://{cfg.anthropic_region}-aiplatform.googleapis.com/v1/projects/"
-        f"{cfg.project_id}/locations/{cfg.anthropic_region}/publishers/anthropic/"
-        f"models/{vertex_model}:{action}"
+    url = _build_vertex_url(
+        cfg,
+        region=cfg.anthropic_region,
+        publisher="anthropic",
+        model_or_endpoint_path=f"{vertex_model}:{action}",
     )
 
     token = await tm.get_token()
@@ -510,10 +543,11 @@ async def _handle_gemini(
     except Exception:
         body = {}
 
-    url = (
-        f"https://{cfg.gemini_region}-aiplatform.googleapis.com/v1/projects/"
-        f"{cfg.project_id}/locations/{cfg.gemini_region}/publishers/google/"
-        f"models/{vertex_model}:{action}"
+    url = _build_vertex_url(
+        cfg,
+        region=cfg.gemini_region,
+        publisher="google",
+        model_or_endpoint_path=f"{vertex_model}:{action}",
     )
     # Pass through query params (e.g., alt=sse).
     if request.url.query:
@@ -589,9 +623,12 @@ async def _handle_openai(request: Request, cfg: Settings, tm: TokenManager) -> A
         # See: https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/call-gemini-using-openai-library
         bare_model = requested_model.removeprefix("google/")
         vertex_model = cfg.gemini_model_aliases.get(bare_model, bare_model)
-        url = (
-            f"https://{cfg.gemini_region}-aiplatform.googleapis.com/v1beta1/projects/"
-            f"{cfg.project_id}/locations/{cfg.gemini_region}/endpoints/openapi/chat/completions"
+        url = _build_vertex_url(
+            cfg,
+            region=cfg.gemini_region,
+            publisher="",
+            model_or_endpoint_path="endpoints/openapi/chat/completions",
+            api_version="v1beta1",
         )
         upstream_body = dict(body)
         upstream_body["model"] = f"google/{vertex_model}"
@@ -604,9 +641,12 @@ async def _handle_openai(request: Request, cfg: Settings, tm: TokenManager) -> A
     elif requested_model in cfg.maas_model_aliases:
         # MaaS partner models (Kimi, GLM, MiniMax, Qwen, Grok).
         path_fragment = cfg.maas_model_aliases[requested_model]
-        url = (
-            f"https://{cfg.maas_region}-aiplatform.googleapis.com/v1beta1/projects/"
-            f"{cfg.project_id}/locations/{cfg.maas_region}/{path_fragment}/chat/completions"
+        url = _build_vertex_url(
+            cfg,
+            region=cfg.maas_region,
+            publisher="",
+            model_or_endpoint_path=f"{path_fragment}/chat/completions",
+            api_version="v1beta1",
         )
         upstream_body = dict(body)
         upstream_body["model"] = path_fragment.rsplit("/", 1)[-1]
@@ -708,10 +748,11 @@ async def _handle_openai_to_anthropic(
     anthropic_body["anthropic_version"] = "vertex-2023-10-16"
 
     action = "streamRawPredict" if streaming else "rawPredict"
-    url = (
-        f"https://{cfg.anthropic_region}-aiplatform.googleapis.com/v1/projects/"
-        f"{cfg.project_id}/locations/{cfg.anthropic_region}/publishers/anthropic/"
-        f"models/{vertex_model}:{action}"
+    url = _build_vertex_url(
+        cfg,
+        region=cfg.anthropic_region,
+        publisher="anthropic",
+        model_or_endpoint_path=f"{vertex_model}:{action}",
     )
 
     logger.info(
